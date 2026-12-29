@@ -1,0 +1,122 @@
+# 등대 파도 디펜스 (com.hulkmacaron.g17lighthouse 임시 패키지명) 빌드 전용 파일
+# 주간 점검 날짜: 2026-12-29
+# 소스는 비공개 저장소 G17 에 있으며, 이 공개 저장소에는 빌드 파일 하나만 둔다.
+# 필요한 Secrets: G17_TOKEN 1개만. 업로드 키는 비공개 저장소 signing/ 파일에서 빌드 중에만 복원한다.
+# 빌드 결과는 비공개 저장소 최신 릴리스로만 올리고 이전 릴리스는 삭제한다.
+# 공개 아티팩트는 만들지 않으며, 이전 실행 기록은 이 워크플로가 삭제한다.
+# (실행 중인 현재 기록 1개는 남고 다음 빌드 때 삭제된다.)
+name: build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: tlsgusdlf33/G17
+          token: ${{ secrets.G17_TOKEN }}
+          persist-credentials: false
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install platform 36
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0"
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+      - name: Logic tests
+        run: node --test tests/logic.test.mjs
+      - name: Restore signing key from private repo files
+        run: |
+          test -s signing/upload-keystore.p12.b64
+          test -s signing/keystore-password.txt
+          test -s signing/key-alias.txt
+          base64 -d signing/upload-keystore.p12.b64 > signing/upload-keystore.p12
+          KS_PW="$(cat signing/keystore-password.txt)"
+          KS_ALIAS="$(cat signing/key-alias.txt)"
+          echo "::add-mask::$KS_PW"
+          printf 'storeFile=signing/upload-keystore.p12\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$KS_PW" "$KS_ALIAS" "$KS_PW" > keystore.properties
+      - name: Build release APK and AAB
+        run: gradle :app:assembleRelease :app:bundleRelease --no-daemon --console=plain
+      - name: Verify and rename artifacts
+        run: |
+          VERSION="$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -1)"
+          test -n "$VERSION"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk "dist/g17-lighthouse-defense-$VERSION.apk"
+          cp app/build/outputs/bundle/release/app-release.aab "dist/g17-lighthouse-defense-$VERSION.aab"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "dist/g17-lighthouse-defense-$VERSION.apk"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging \
+            "dist/g17-lighthouse-defense-$VERSION.apk" > /tmp/badging.txt
+          grep -E "^package: name='com.hulkmacaron.g17lighthouse'" /tmp/badging.txt
+          ls -lh dist
+      - name: Emulator run test
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          script: |
+            adb install -r dist/g17-lighthouse-defense-$VERSION.apk
+            adb shell am start -n com.hulkmacaron.g17lighthouse/.MainActivity
+            sleep 12
+            adb shell pidof com.hulkmacaron.g17lighthouse
+            adb shell dumpsys activity activities | grep -m1 -i g17lighthouse
+            adb exec-out screencap -p > /tmp/g17-emulator.png
+            ls -lh /tmp/g17-emulator.png
+      - name: Security check
+        run: |
+          test "$(ls dist | wc -l)" -eq 2
+          if ls dist | grep -qiE 'keystore|\.jks$|\.p12$|\.properties$|password'; then
+            echo "secret file in dist" >&2; exit 1
+          fi
+          if grep -RInE 'BEGIN (RSA |EC )?PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|github_pat_' \
+              --exclude-dir=.git --exclude-dir=.gradle --exclude-dir=build --exclude-dir=dist \
+              --exclude-dir=signing --exclude=keystore.properties . ; then
+            echo "hardcoded secret pattern found" >&2; exit 1
+          fi
+          echo "security check OK"
+      - name: Publish latest release to private repo
+        env:
+          GH_TOKEN: ${{ secrets.G17_TOKEN }}
+        run: |
+          TAG="v$VERSION"
+          gh release list --repo tlsgusdlf33/G17 --limit 100 --json tagName -q '.[].tagName' \
+            | while read -r old; do
+                [ -n "$old" ] && gh release delete "$old" --repo tlsgusdlf33/G17 --yes --cleanup-tag || true
+              done
+          gh release create "$TAG" \
+            "dist/g17-lighthouse-defense-$VERSION.apk" "dist/g17-lighthouse-defense-$VERSION.aab" \
+            --repo tlsgusdlf33/G17 \
+            --title "등대 파도 디펜스 $TAG" \
+            --notes "서명 APK/AAB (공개 저장소 빌드 파일로 자동 빌드, AdMob 테스트 ID 상태 - 스토어 출시 전 실제 ID 교체 필요)"
+          gh release list --repo tlsgusdlf33/G17 --limit 5
+      - name: Delete public artifacts and old runs
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts" --paginate \
+            -q '.artifacts[].id' | while read -r id; do
+              [ -n "$id" ] && gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" || true
+            done
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs" --paginate \
+            -q '.workflow_runs[].id' | while read -r id; do
+              if [ -n "$id" ] && [ "$id" != "$GITHUB_RUN_ID" ]; then
+                gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/runs/$id" || true
+              fi
+            done
+          echo "cleanup done (current run record remains until next build)"
