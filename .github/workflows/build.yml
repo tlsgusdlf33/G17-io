@@ -1,4 +1,4 @@
-# 등대 파도 디펜스 (com.hulkmacaron.g17lighthouse 임시 패키지명) 빌드 전용 파일
+# 등대 파도 디펜스 (com.hulkmacaron.lighthousedefense) 빌드 전용 파일
 # 주간 점검 날짜: 2026-12-29
 # 소스는 비공개 저장소 G17 에 있으며, 이 공개 저장소에는 빌드 파일 하나만 둔다.
 # 필요한 Secrets: G17_TOKEN 1개만. 업로드 키는 비공개 저장소 signing/ 파일에서 빌드 중에만 복원한다.
@@ -61,7 +61,7 @@ jobs:
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "dist/g17-lighthouse-defense-$VERSION.apk"
           "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging \
             "dist/g17-lighthouse-defense-$VERSION.apk" > /tmp/badging.txt
-          grep -E "^package: name='com.hulkmacaron.g17lighthouse'" /tmp/badging.txt
+          grep -E "^package: name='com.hulkmacaron.lighthousedefense'" /tmp/badging.txt
           ls -lh dist
       - name: Emulator run test
         uses: reactivecircus/android-emulator-runner@v2
@@ -71,12 +71,35 @@ jobs:
           arch: x86_64
           script: |
             adb install -r dist/g17-lighthouse-defense-$VERSION.apk
-            adb shell am start -n com.hulkmacaron.g17lighthouse/.MainActivity
+            adb shell am start -n com.hulkmacaron.lighthousedefense/.MainActivity
             sleep 12
-            adb shell pidof com.hulkmacaron.g17lighthouse
-            adb shell dumpsys activity activities | grep -m1 -i g17lighthouse
+            adb shell pidof com.hulkmacaron.lighthousedefense
+            adb shell dumpsys activity activities | grep -m1 -i lighthousedefense
             adb exec-out screencap -p > /tmp/g17-emulator.png
             ls -lh /tmp/g17-emulator.png
+      - name: Upload emulator screenshot to private repo
+        env:
+          GH_TOKEN: ${{ secrets.G17_TOKEN }}
+        run: |
+          test -s /tmp/g17-emulator.png
+          SHA=$(gh api repos/tlsgusdlf33/G17/contents/previews/emulator.png --jq .sha 2>/dev/null || true)
+          python3 - "$SHA" <<'PY'
+          import base64, json, subprocess, sys
+          body = {
+              "message": "에뮬레이터 실제 화면 캡처 (그래픽 검수용)",
+              "branch": "main",
+              "content": base64.b64encode(open("/tmp/g17-emulator.png", "rb").read()).decode(),
+          }
+          if sys.argv[1]:
+              body["sha"] = sys.argv[1]
+          subprocess.run(
+              ["gh", "api", "-X", "PUT",
+               "repos/tlsgusdlf33/G17/contents/previews/emulator.png",
+               "--input", "-"],
+              input=json.dumps(body), text=True, check=True,
+              stdout=subprocess.DEVNULL)
+          print("screenshot uploaded")
+          PY
       - name: Security check
         run: |
           test "$(ls dist | wc -l)" -eq 2
